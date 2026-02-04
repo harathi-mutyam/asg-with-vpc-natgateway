@@ -1,0 +1,306 @@
+classic production-style Terraform AWS project (VPC + ALB + ASG).
+terraform-aws-alb-asg/
+│
+└── userdata.sh                  # EC2 bootstrap script
+│
+├── provider.tf                  # Terraform & AWS provider configuration
+├── variables.tf                     # Input variables
+├── data.tf                          # Data sources (AMI lookup)
+├── vpc.tf                         # VPC, subnets, IGW, NAT, route tables
+├── security.tf                      # Security groups (ALB & EC2)
+├── asg.tf             # ALB, Target Group, Listener, ASG, Launch Template
+├── outputs.tf                       # Terraform outputs (ALB DNS)
+│
+├── terraform.tfvars                 # (Optional) Variable values override
+
+
+Provider.tf
+
+#which cloud platform we are using and how to connect to it
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+provider "aws" {
+    region = var.region
+  
+}
+
+Var.tf
+
+variable "region" {
+  default = "us-east-1"
+}
+variable "custom_vpc_cidr" {
+  default = "10.0.0.0/16"
+}
+variable "vpc_avaliablitiy_zones" {
+    type = list(string)
+    default = [ "us-east-1a","us-east-1b","us-east-1c" ]
+}
+variable "instancetype" {
+    default = "t2.micro"
+}
+variable "asg_desired_capacity" {
+    default = 2
+}
+variable "asg_min" {
+    default = 1
+}
+variable "asg_max" {
+    default = 3
+}
+
+
+Data.tf 
+
+data "aws_ami" "amazon_linux" {
+
+  most_recent = true #latest version
+  owners      = ["amazon"]
+
+  filter {
+    name   = "name"
+    values = ["amzn2-ami-hvm-*-x86_64-gp2"]
+  }
+}
+
+Vpc.tf
+
+resource "aws_vpc" "custom_vpc" {
+  cidr_block = var.custom_vpc_cidr
+  enable_dns_hostnames = true   
+  enable_dns_support = true
+  tags = {
+    Name ="my_vpc"
+  }
+}
+resource "aws_subnet" "public_subnet" {
+  vpc_id = aws_vpc.custom_vpc.id
+  count = length(var.vpc_avaliablitiy_zones)
+  cidr_block = cidrsubnet(aws_vpc.custom_vpc.cidr_block,8,count.index+1)
+  availability_zone = element(var.vpc_avaliablitiy_zones,count.index)
+  tags = {
+    Name= "custom Vpc Public Subnet ${count.index+1}"
+  }
+
+}
+resource "aws_subnet" "private_subnet" {
+  vpc_id = aws_vpc.custom_vpc.id
+  count = length(var.vpc_avaliablitiy_zones)
+  #cidr_block = cidrsubnet(aws_vpc.custom_vpc.cidr_block,8,count.index+4)
+  cidr_block = cidrsubnet(aws_vpc.custom_vpc.cidr_block,8,count.index+8)
+  availability_zone = element(var.vpc_avaliablitiy_zones,count.index)
+  tags = {
+    Name = "custom vpc private subnet ${count.index+1}"
+  }
+}
+resource "aws_internet_gateway" "igw_vpc" {
+  vpc_id = aws_vpc.custom_vpc.id
+  tags = {
+    Name ="custom-Internet_gateway"
+  }
+}
+resource "aws_route_table" "my_route_table_public_subnet" {
+  vpc_id = aws_vpc.custom_vpc.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.igw_vpc.id
+  }
+  tags = {
+    Name ="Public Subnet Route Table"
+  }
+}
+resource "aws_route_table_association" "public_subnet_RTassociation" {
+  route_table_id = aws_route_table.my_route_table_public_subnet.id
+  count = length(var.vpc_avaliablitiy_zones)
+  subnet_id = element(aws_subnet.public_subnet[*].id,count.index)
+}
+
+resource "aws_eip" "eip" {
+  domain = "vpc"
+  depends_on = [ aws_internet_gateway.igw_vpc ]
+}
+
+# nat gateway
+resource "aws_nat_gateway" "my_nat_gateway" {
+  allocation_id = aws_eip.eip.id
+  subnet_id = element(aws_subnet.public_subnet[*].id,0)
+  depends_on = [aws_internet_gateway.igw_vpc ]
+  tags = {
+    Name = "my_nat_gateway"
+  }
+}
+#Route table for Private subnet
+resource "aws_route_table" "my_route_table_private_subnet" {
+  depends_on = [ aws_nat_gateway.my_nat_gateway ]
+  vpc_id = aws_vpc.custom_vpc.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_nat_gateway.my_nat_gateway.id
+  }
+   tags = {
+    Name ="Private Subnet Route Table"
+  } 
+}
+resource "aws_route_table_association" "private_subnet_RTassociation" {
+  route_table_id = aws_route_table.my_route_table_private_subnet.id
+  count = length(var.vpc_avaliablitiy_zones)
+  subnet_id = element(aws_subnet.private_subnet[*].id , count.index)
+}
+
+
+Security.tf
+
+#security group fpr alb
+resource "aws_security_group" "alb_sg" {
+  name        = "my-alb-sg"
+  description = "Security Group for Application Load Balancer"
+
+  vpc_id = aws_vpc.custom_vpc.id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "my-alb-sg"
+  }
+}
+# Security Group for EC2 Instances (ALB -> EC2)
+resource "aws_security_group" "ec2_sg" {
+  name        = "my-ec2-sg"
+  description = "Security Group for Web Server Instances"
+
+  vpc_id = aws_vpc.custom_vpc.id
+
+  ingress {
+    from_port       = 0
+    to_port         = 0
+    protocol        = "-1"
+    security_groups = [aws_security_group.alb_sg.id]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "my-ec2-sg"
+  }
+}
+
+Asg.tf
+
+#2. Application Load Balancer
+resource "aws_lb" "app_lb" {
+  name               = "my-app-lb"
+  load_balancer_type = "application"
+  internal           = false
+  security_groups    = [aws_security_group.alb_sg.id]
+  subnets            = aws_subnet.public_subnet[*].id   #aws_subnet.public_subnet[*].id
+  depends_on         = [aws_internet_gateway.igw_vpc]
+  tags = {
+    Name = "my_app-LB"
+  }
+}
+#target group for alb
+resource "aws_lb_target_group" "alb_target_group" {
+  name = "alb-target-group"
+  port = 80
+  protocol = "HTTP"
+  vpc_id = aws_vpc.custom_vpc.id
+  target_type = "instance"  
+  health_check {
+  path = "/"
+    }
+  tags = {
+    Name = "my_target_group"
+  }
+  
+}
+resource "aws_lb_listener" "alb_listener" {
+  load_balancer_arn = aws_lb.app_lb.arn
+  port = "80"
+  protocol = "HTTP"
+  default_action {
+    type = "forward"
+    target_group_arn = aws_lb_target_group.alb_target_group.arn
+  }
+  tags = {
+    Name = "my_alb_listener"
+  }
+}
+#Launch template
+resource "aws_launch_template" "web_launch_template" {
+  name = "my_web_server-Lt"
+  image_id = data.aws_ami.amazon_linux.id
+  instance_type = var.instancetype
+  network_interfaces {
+    associate_public_ip_address = false
+    security_groups = [aws_security_group.ec2_sg.id]
+  }
+  user_data = filebase64("userdata.sh")
+tag_specifications {
+  resource_type = "instance"
+  tags = {
+    Name = "asg_Instance"
+    }
+  }
+}
+resource "aws_autoscaling_group" "demo_asg" {
+  name = "my_asg_demo"
+  desired_capacity = var.asg_desired_capacity
+  min_size = var.asg_min
+  max_size = var.asg_max
+  target_group_arns = [ aws_lb_target_group.alb_target_group.arn ]
+  vpc_zone_identifier = aws_subnet.private_subnet[*].id
+  launch_template {
+    id = aws_launch_template.web_launch_template.id
+    version = "$Latest"
+  }
+  health_check_type = "EC2"
+   tag {
+    key                 = "Name"
+    value               = "autoscaling-instance"
+    propagate_at_launch = true
+  }
+}
+
+Output.tf
+output "alb_dns_name" {
+  value = aws_lb.app_lb.dns_name
+}
+
+Userdata.sh
+
+#!/bin/bash
+yum update -y
+yum install -y httpd wget unzip
+systemctl start httpd
+systemctl enable httpd
+cd /tmp
+wget https://www.tooplate.com/zip-templates/2150_living_parallax.zip
+unzip -o 2150_living_parallax.zip
+cp -r 2150_living_parallax/* /var/www/html/
+chown -R apache:apache /var/www/html/
+
+
+
